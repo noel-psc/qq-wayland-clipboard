@@ -13,8 +13,8 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use platform::wayland::{self, MimeSource, MimeType, Source, Watcher as WaylandWatcher};
 use platform::x11::{
-    Clipboard as XClipboard, OwnerToken, SelectionHandle, Server as XServer, Shared as XShared,
-    Target as XTarget, Watcher as XWatcher,
+    Clipboard as XClipboard, Fetcher, OwnerToken, SelectionHandle, Server as XServer,
+    Shared as XShared, Target as XTarget, TimedOut, Watcher as XWatcher,
 };
 use quick_xml::{Reader, XmlVersion, events::Event};
 use rustix::process::{Pid, Signal, kill_process};
@@ -28,7 +28,11 @@ const URI_LIST_MIME: &str = "text/uri-list";
 const QQ_RICH_MIME: &str = "QQ_Unicode_RichEdit_Format";
 const OWN_MIME: &str = "application/x-qq-wayland-clipboard";
 const MAX_SELECTION_BYTES: usize = 512 * 1024 * 1024;
+/// Payload reads may include an INCR transfer of a large image, so they get the longer budget.
 const X_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Asking the owner which targets it offers should be answered immediately; waiting seconds there only
+/// blocks later copies behind a dead or hung client.
+const TARGET_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 struct XTargets {
@@ -88,6 +92,9 @@ impl std::fmt::Display for Superseded {
 impl std::error::Error for Superseded {}
 
 /// A buffer that holds the latest clipboard job, replacing any previous job if a new copy is observed.
+///
+/// Dropping the intermediate copy is deliberate: only the newest content is worth publishing, and
+/// mirroring a job that a newer copy already superseded would put stale data on the clipboard.
 #[derive(Default)]
 struct LatestJob {
     job: Mutex<Option<ClipboardJob>>,
@@ -135,9 +142,13 @@ fn normalize_png(data: Vec<u8>) -> Result<Option<Vec<u8>>> {
     Ok(Some(png))
 }
 
-fn qq_file_uri(data: &[u8]) -> Option<Vec<u8>> {
+/// Collect every file element of QQ's private rich text into a standard `text/uri-list` payload.
+///
+/// QQ encodes copied files as `EditElement` entries with `type="4"`; one element appears per file, and
+/// directories are allowed.
+fn qq_file_uris(data: &[u8]) -> Option<Vec<u8>> {
     let mut reader = Reader::from_reader(data);
-    let mut file_path = None;
+    let mut paths = Vec::new();
 
     loop {
         match reader.read_event() {
@@ -158,11 +169,16 @@ fn qq_file_uri(data: &[u8]) -> Option<Vec<u8>> {
                         _ => {}
                     }
                 }
-                if element_type.as_deref() == Some("4") {
-                    if file_path.is_some() {
-                        return None;
-                    }
-                    file_path = path;
+                if element_type.as_deref() != Some("4") {
+                    continue;
+                }
+                let Some(path) = path else { continue };
+                // A path that no longer exists would produce a URI the receiving application cannot open.
+                if !std::path::Path::new(&path).exists() {
+                    continue;
+                }
+                if let Ok(uri) = Url::from_file_path(&path) {
+                    paths.push(uri.to_string());
                 }
             }
             Ok(Event::Eof) => break,
@@ -171,15 +187,15 @@ fn qq_file_uri(data: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    let file_path = file_path?;
-    let path = std::path::Path::new(&file_path);
-    if !path.is_file() {
+    if paths.is_empty() {
         return None;
     }
-
-    let mut uri = Url::from_file_path(path).ok()?.to_string().into_bytes();
-    uri.extend(b"\r\n");
-    Some(uri)
+    let mut list = String::new();
+    for uri in paths {
+        list.push_str(&uri);
+        list.push_str("\r\n");
+    }
+    Some(list.into_bytes())
 }
 
 struct ChildGuard(Child);
@@ -265,6 +281,13 @@ fn main() -> Result<()> {
         .trim()
         .parse()
         .with_context(|| format!("invalid Xvfb display number: {line:?}"))?;
+    // Xvfb reports the display only after binding it; if it exited anyway the number belongs to another
+    // server (for example a previous instance that is still shutting down).
+    if let Some(status) = xvfb.0.try_wait()? {
+        bail!(
+            "Xvfb exited while claiming display :{number}: {status}; is the display already in use?"
+        );
+    }
     let display = format!(":{number}");
 
     // To prevent race conditions, we track the generation of the X11 and Wayland clipboards.
@@ -285,14 +308,15 @@ fn main() -> Result<()> {
     let x_watcher = XWatcher::new(&display).context("failed to watch isolated X11 clipboard")?;
 
     // Worker Type 0: Serve the isolated X11 clipboard ourselves so that QQ never reads stale or missing content.
-    let server = XServer::new(&display, selection_source)
+    // Payload fetches run on their own thread, so a slow Wayland source cannot stall the X11 answers.
+    let (fetcher, fetch_wake) = Fetcher::spawn(|mime| wayland::read(mime, MAX_SELECTION_BYTES))
+        .context("failed to start the clipboard fetch thread")?;
+    let server = XServer::new(&display, selection_source, fetcher, fetch_wake)
         .context("failed to own the isolated X11 clipboard")?;
     let server_window = server.window();
     let service_events = events.clone();
     thread::spawn(move || {
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            server.serve(|mime| wayland::read(mime, MAX_SELECTION_BYTES))
-        }));
+        let result = catch_unwind(AssertUnwindSafe(|| server.serve()));
         let _ = service_events.send(LaunchEvent::Service("X11 selection server", result));
     });
 
@@ -327,31 +351,28 @@ fn main() -> Result<()> {
         let _ = service_events.send(LaunchEvent::Service("X11 watcher", result));
     });
 
-    // Worker Type 3: The consumers that process jobs from the queue and mirror the content to the other clipboard.
-    // We use two threads to allow concurrent mirroring, which is useful when user quickly copys twice in a row.
-    for name in ["clipboard worker 1", "clipboard worker 2"] {
-        let clipboard =
-            XClipboard::new(&display).context("failed to open isolated X11 clipboard")?;
-        let targets = XTargets::new(&clipboard)?;
-        let jobs = jobs.clone();
-        let selection = selection.clone();
-        let x_generation = x_generation.clone();
-        let wayland_generation = wayland_generation.clone();
-        let service_events = events.clone();
-        thread::spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                bridge(
-                    clipboard,
-                    targets,
-                    jobs,
-                    selection,
-                    x_generation,
-                    wayland_generation,
-                )
-            }));
-            let _ = service_events.send(LaunchEvent::Service(name, result));
-        });
-    }
+    // Worker Type 3: The consumer that processes jobs from the queue and mirrors the content to the other clipboard.
+    // A single worker keeps publication ordered; concurrent workers could commit an older job after a newer one.
+    let clipboard = XClipboard::new(&display).context("failed to open isolated X11 clipboard")?;
+    let targets = XTargets::new(&clipboard)?;
+    let jobs = jobs.clone();
+    let selection = selection.clone();
+    let x_generation = x_generation.clone();
+    let wayland_generation = wayland_generation.clone();
+    let service_events = events.clone();
+    thread::spawn(move || {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            bridge(
+                clipboard,
+                targets,
+                jobs,
+                selection,
+                x_generation,
+                wayland_generation,
+            )
+        }));
+        let _ = service_events.send(LaunchEvent::Service("clipboard worker", result));
+    });
 
     let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
     eprintln!("QQ Wayland clipboard wrapper: Wayland={wayland}, isolated X11={display}");
@@ -448,117 +469,147 @@ fn mirror(
     // We are actually manually implementing a "cancellation token" pattern here.
 
     job.ensure_current(x_generation, wayland_generation)?;
-    let offered = match clipboard.targets(MAX_SELECTION_BYTES, X_READ_TIMEOUT, || {
-        job.ensure_current(x_generation, wayland_generation)
-    }) {
-        Ok(targets) => targets,
-        Err(error) if error.is::<Superseded>() => return Err(error),
-        // FIXME: allow one retry to fix some annoying situations.
-        Err(first_error) => match clipboard.targets(MAX_SELECTION_BYTES, X_READ_TIMEOUT, || {
-            job.ensure_current(x_generation, wayland_generation)
-        }) {
-            Ok(targets) => targets,
-            Err(error) if error.is::<Superseded>() => return Err(error),
-            Err(error) => {
-                eprintln!(
-                    "failed to read X11 clipboard targets after retry: {error} (first attempt: {first_error})"
-                );
-                return Ok(());
-            }
-        },
+    let offered = match read_targets(clipboard, job, x_generation, wayland_generation)? {
+        Some(offered) => offered,
+        None => return Ok(()),
     };
 
-    // Case 1: Handle pure image.
-    // Note that QQ ALWAYS offers image/png even when the content is not a PNG (e.g. a JPEG).
+    // Every advertised target is read in one batch, so the owner sees a single round trip.
+    // QQ always offers image/png, even when the payload is a JPEG, and it may offer text next to an
+    // image, so an image does not end the job.
+    let mut wanted: Vec<(XTarget, Wanted)> = Vec::new();
     if offered.contains(&targets.image_png) {
-        let image = match clipboard
-            .read(
-                targets.image_png,
-                MAX_SELECTION_BYTES,
-                X_READ_TIMEOUT,
-                || job.ensure_current(x_generation, wayland_generation),
-            )
-            .and_then(|image| image.map_or(Ok(None), normalize_png))
-        {
-            Ok(Some(image)) => image,
-            Ok(None) => {
-                eprintln!("X11 image/png owner returned no supported image");
-                return Ok(());
-            }
-            Err(error) if error.is::<Superseded>() => return Err(error),
-            Err(error) => {
-                eprintln!("failed to read or convert image from isolated X11: {error}");
-                return Ok(());
-            }
-        };
-        let size = image.len();
-        if publish(
-            selection,
-            job,
-            x_generation,
-            wayland_generation,
-            vec![MimeSource {
-                source: Source::Bytes(image.into_boxed_slice()),
-                mime_type: MimeType::Specific(PNG_MIME.to_owned()),
-            }],
-        )? {
-            eprintln!("mirrored image/png: {size} bytes");
-        }
-        return Ok(());
+        wanted.push((targets.image_png, Wanted::Image));
     }
-
-    // Case 2: Handle text, preferring QQ rich text before its plain text and HTML fallbacks.
-    if !offered.contains(&targets.qq_rich) && !offered.contains(&targets.text) {
+    for (target, mime_type) in [
+        (targets.qq_rich, MimeType::Specific(QQ_RICH_MIME.to_owned())),
+        (targets.text, MimeType::Text),
+        (targets.html, MimeType::Specific(HTML_MIME.to_owned())),
+    ] {
+        if offered.contains(&target) {
+            wanted.push((target, Wanted::Text(mime_type)));
+        }
+    }
+    if wanted.is_empty() {
         eprintln!(
             "left unsupported X11 clipboard owner unchanged: {}",
             job.owner.id()
         );
         return Ok(());
     }
+    let read: Vec<XTarget> = wanted.iter().map(|(target, _)| *target).collect();
+    let payloads = match clipboard.read_many(&read, MAX_SELECTION_BYTES, X_READ_TIMEOUT, || {
+        job.ensure_current(x_generation, wayland_generation)
+    }) {
+        Ok(payloads) => payloads,
+        Err(error) if error.is::<Superseded>() => return Err(error),
+        Err(error) if error.is::<TimedOut>() => {
+            eprintln!("X11 clipboard owner did not answer: {error}");
+            return Ok(());
+        }
+        Err(error) => {
+            eprintln!("failed to read the isolated X11 clipboard: {error}");
+            return Ok(());
+        }
+    };
 
     let mut sources = Vec::new();
-    let mut file_uri = None;
-    for (target, mime_type) in [
-        (targets.qq_rich, MimeType::Specific(QQ_RICH_MIME.to_owned())),
-        (targets.text, MimeType::Text),
-        (targets.html, MimeType::Specific(HTML_MIME.to_owned())),
-    ] {
-        if !offered.contains(&target) {
+    let mut file_uris = None;
+    for ((target, want), payload) in wanted.into_iter().zip(payloads) {
+        let Some(payload) = payload else {
+            eprintln!("X11 clipboard owner refused {}", want.label());
             continue;
-        }
-        let data = match clipboard.read(target, MAX_SELECTION_BYTES, X_READ_TIMEOUT, || {
-            job.ensure_current(x_generation, wayland_generation)
-        }) {
-            Ok(Some(data)) => data,
-            Ok(None) => {
-                eprintln!("X11 clipboard owner refused {mime_type:?}");
-                return Ok(());
-            }
-            Err(error) if error.is::<Superseded>() => return Err(error),
-            Err(error) => {
-                eprintln!("failed to read {mime_type:?} from isolated X11: {error}");
-                return Ok(());
-            }
         };
-        if target == targets.qq_rich {
-            file_uri = qq_file_uri(&data);
+        match want {
+            Wanted::Image => match normalize_png(payload) {
+                Ok(Some(image)) => {
+                    eprintln!("mirrored image/png: {} bytes", image.len());
+                    sources.push(MimeSource {
+                        source: Source::Bytes(image.into_boxed_slice()),
+                        mime_type: MimeType::Specific(PNG_MIME.to_owned()),
+                    });
+                }
+                Ok(None) => eprintln!("X11 image/png owner returned no supported image"),
+                Err(error) => eprintln!("failed to convert image from isolated X11: {error}"),
+            },
+            Wanted::Text(mime_type) => {
+                if target == targets.qq_rich {
+                    file_uris = qq_file_uris(&payload);
+                }
+                sources.push(MimeSource {
+                    source: Source::Bytes(payload.into_boxed_slice()),
+                    mime_type,
+                });
+            }
         }
-        sources.push(MimeSource {
-            source: Source::Bytes(data.into_boxed_slice()),
-            mime_type,
-        });
     }
-    if let Some(uri) = file_uri {
+    if let Some(uris) = file_uris {
         sources.push(MimeSource {
-            source: Source::Bytes(uri.into_boxed_slice()),
+            source: Source::Bytes(uris.into_boxed_slice()),
             mime_type: MimeType::Specific(URI_LIST_MIME.to_owned()),
         });
     }
+
+    if sources.is_empty() {
+        eprintln!(
+            "left unsupported X11 clipboard owner unchanged: {}",
+            job.owner.id()
+        );
+        return Ok(());
+    }
     let count = sources.len();
     if publish(selection, job, x_generation, wayland_generation, sources)? {
-        eprintln!("mirrored text clipboard: {count} MIME types");
+        eprintln!("mirrored clipboard: {count} MIME types");
     }
     Ok(())
+}
+
+/// What a batched X11 read is expected to return.
+enum Wanted {
+    Image,
+    Text(MimeType),
+}
+
+impl Wanted {
+    fn label(&self) -> String {
+        match self {
+            Wanted::Image => PNG_MIME.to_owned(),
+            Wanted::Text(mime_type) => format!("{mime_type:?}"),
+        }
+    }
+}
+
+/// Read the targets offered by the isolated X11 owner, retrying once when the failure may be transient.
+fn read_targets(
+    clipboard: &mut XClipboard,
+    job: ClipboardJob,
+    x_generation: &AtomicU64,
+    wayland_generation: &AtomicU64,
+) -> Result<Option<Vec<XTarget>>> {
+    let attempt = |clipboard: &mut XClipboard| {
+        clipboard.targets(MAX_SELECTION_BYTES, TARGET_TIMEOUT, || {
+            job.ensure_current(x_generation, wayland_generation)
+        })
+    };
+    match attempt(clipboard) {
+        Ok(targets) => Ok(Some(targets)),
+        Err(error) if error.is::<Superseded>() => Err(error),
+        // A silent owner needs a fresh copy, not a second identical wait.
+        Err(error) if error.is::<TimedOut>() => {
+            eprintln!("X11 clipboard owner did not answer TARGETS: {error}");
+            Ok(None)
+        }
+        Err(first_error) => match attempt(clipboard) {
+            Ok(targets) => Ok(Some(targets)),
+            Err(error) if error.is::<Superseded>() => Err(error),
+            Err(error) => {
+                eprintln!(
+                    "failed to read X11 clipboard targets after retry: {error} (first attempt: {first_error})"
+                );
+                Ok(None)
+            }
+        },
+    }
 }
 
 /// Publish mirrored content to Wayland and hand it to the isolated X11 selection server.
@@ -656,17 +707,37 @@ mod tests {
             r#"<QQRichEditFormat><EditElement type="4" filepath="{}" shortcut=""/></QQRichEditFormat>"#,
             path.display()
         );
-        let uri = qq_file_uri(xml.as_bytes()).unwrap();
+        let uri = qq_file_uris(xml.as_bytes()).unwrap();
         let expected = format!("{}\r\n", Url::from_file_path(path).unwrap());
 
         assert_eq!(uri, expected.as_bytes());
     }
 
     #[test]
-    fn relative_qq_file_path_is_ignored() {
+    fn qq_files_are_exposed_as_one_uri_list() {
+        let first = std::env::current_exe().unwrap();
+        let second = std::path::Path::new(&first).parent().unwrap().to_path_buf();
+        let xml = format!(
+            r#"<QQRichEditFormat><EditElement type="4" filepath="{}"/><EditElement type="0"/><EditElement filepath="{}"/><EditElement type="4" filepath="{}"/></QQRichEditFormat>"#,
+            first.display(),
+            first.display(),
+            second.display()
+        );
+        let uri = qq_file_uris(xml.as_bytes()).unwrap();
+        let expected = format!(
+            "{}\r\n{}\r\n",
+            Url::from_file_path(&first).unwrap(),
+            Url::from_file_path(&second).unwrap()
+        );
+
+        assert_eq!(String::from_utf8(uri).unwrap(), expected);
+    }
+
+    #[test]
+    fn missing_qq_file_is_ignored() {
         let xml =
             r#"<QQRichEditFormat><EditElement type="4" filepath="Cargo.toml"/></QQRichEditFormat>"#;
 
-        assert_eq!(qq_file_uri(xml.as_bytes()), None);
+        assert_eq!(qq_file_uris(xml.as_bytes()), None);
     }
 }

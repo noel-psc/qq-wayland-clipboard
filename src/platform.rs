@@ -5,7 +5,7 @@ pub(crate) mod x11 {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use anyhow::{Context, Result, bail, ensure};
+    use anyhow::{Context, Result, ensure};
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
@@ -20,13 +20,29 @@ pub(crate) mod x11 {
 
     /// How long a single blocking poll may wait before cancellation checks run again.
     const POLL_SLICE: Duration = Duration::from_millis(50);
+    /// Most targets read in one pipelined batch.
+    const MAX_BATCH: usize = 8;
     /// Largest payload written through a single property update; bigger values use INCR.
     const INCR_THRESHOLD: usize = 64 * 1024;
     /// Chunk size of an INCR transfer, kept well below the smallest maximum request size.
     const INCR_CHUNK: usize = 64 * 1024;
+    /// How long an X11 request waits for the Wayland source before it is refused.
+    const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Clipboard payload shared between the Wayland side and the X11 selection server.
     pub(crate) type Shared = Arc<Box<[u8]>>;
+
+    /// The selection owner never answered in time; retrying immediately would only block the worker again.
+    #[derive(Debug)]
+    pub(crate) struct TimedOut;
+
+    impl std::fmt::Display for TimedOut {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("selection owner did not answer in time")
+        }
+    }
+
+    impl std::error::Error for TimedOut {}
 
     x11rb::atom_manager! {
         Atoms: AtomsCookie {
@@ -56,10 +72,21 @@ pub(crate) mod x11 {
     #[derive(Clone, Copy, Eq, PartialEq)]
     pub(crate) struct Target(Atom);
 
+    /// State of one target read issued in a batch.
+    enum BatchState {
+        Waiting,
+        Collecting(Vec<u8>),
+        Collected(Vec<u8>),
+        Refused,
+    }
+
     pub(crate) struct Clipboard {
         connection: RustConnection,
         window: Window,
         atoms: Atoms,
+        /// Property atoms used to keep concurrently requested targets apart; interning them once avoids
+        /// serialising a batch through extra round trips.
+        properties: [Option<Atom>; MAX_BATCH],
     }
 
     impl Clipboard {
@@ -88,6 +115,7 @@ pub(crate) mod x11 {
                 connection,
                 window,
                 atoms,
+                properties: [None; MAX_BATCH],
             })
         }
 
@@ -126,14 +154,161 @@ pub(crate) mod x11 {
                 .collect())
         }
 
-        pub(crate) fn read(
+        /// Read several targets at once: every request is issued before any answer is awaited, so the
+        /// owner pays one round trip instead of one per target.
+        pub(crate) fn read_many(
             &mut self,
-            target: Target,
+            targets: &[Target],
             max_bytes: usize,
             timeout: Duration,
-            check: impl FnMut() -> Result<()>,
-        ) -> Result<Option<Vec<u8>>> {
-            self.read_inner(target.0, target.0, 8, max_bytes, timeout, check)
+            mut check: impl FnMut() -> Result<()>,
+        ) -> Result<Vec<Option<Vec<u8>>>> {
+            check()?;
+            ensure!(
+                targets.len() <= MAX_BATCH,
+                "at most {MAX_BATCH} targets can be read at once"
+            );
+            if targets.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut properties = Vec::with_capacity(targets.len());
+            for index in 0..targets.len() {
+                properties.push(self.property(index)?);
+            }
+            for (target, property) in targets.iter().zip(&properties) {
+                self.connection
+                    .convert_selection(
+                        self.window,
+                        self.atoms.CLIPBOARD,
+                        target.0,
+                        *property,
+                        CURRENT_TIME,
+                    )?
+                    .check()?;
+            }
+            self.connection.flush()?;
+
+            let deadline = Instant::now() + timeout;
+            let mut states: Vec<BatchState> = targets.iter().map(|_| BatchState::Waiting).collect();
+            let mut remaining = targets.len();
+            let result = loop {
+                if remaining == 0 {
+                    break Ok(());
+                }
+                if let Err(error) = check() {
+                    break Err(error);
+                }
+                if Instant::now() >= deadline {
+                    break Err(TimedOut.into());
+                }
+                let Some(event) = self.connection.poll_for_event()? else {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    self.wait_readable(left.min(POLL_SLICE))?;
+                    continue;
+                };
+                match event {
+                    Event::SelectionNotify(event) => {
+                        if event.requestor != self.window || event.selection != self.atoms.CLIPBOARD
+                        {
+                            continue;
+                        }
+                        let Some(index) =
+                            targets.iter().position(|target| target.0 == event.target)
+                        else {
+                            continue;
+                        };
+                        if !matches!(states[index], BatchState::Waiting) {
+                            continue;
+                        }
+                        if event.property == NONE {
+                            states[index] = BatchState::Refused;
+                            remaining -= 1;
+                            continue;
+                        }
+                        let reply = self.read_property(true, event.property, max_bytes)?;
+                        if reply.type_ == self.atoms.INCR {
+                            let capacity = reply
+                                .value32()
+                                .and_then(|mut values| values.next())
+                                .map_or(0, |size| size as usize);
+                            ensure!(
+                                capacity <= max_bytes,
+                                "selection exceeds {max_bytes} bytes: {capacity} bytes requested by INCR"
+                            );
+                            let mut buffer = Vec::new();
+                            buffer
+                                .try_reserve(capacity)
+                                .context("failed to reserve incremental selection buffer")?;
+                            states[index] = BatchState::Collecting(buffer);
+                        } else if reply.type_ == event.target && reply.format == 8 {
+                            states[index] = BatchState::Collected(reply.value);
+                            remaining -= 1;
+                        } else {
+                            // One ill-behaved target must not discard the rest of the batch.
+                            states[index] = BatchState::Refused;
+                            remaining -= 1;
+                        }
+                    }
+                    Event::PropertyNotify(event)
+                        if event.window == self.window && event.state == Property::NEW_VALUE =>
+                    {
+                        let Some(index) = properties
+                            .iter()
+                            .position(|property| *property == event.atom)
+                        else {
+                            continue;
+                        };
+                        let BatchState::Collecting(buffer) = &mut states[index] else {
+                            continue;
+                        };
+                        let reply = self.read_property(true, event.atom, max_bytes)?;
+                        if reply.type_ != targets[index].0 || reply.format != 8 {
+                            eprintln!(
+                                "abandoned an INCR transfer with an unexpected type or format"
+                            );
+                            states[index] = BatchState::Refused;
+                            remaining -= 1;
+                            continue;
+                        }
+                        if reply.value.is_empty() {
+                            states[index] = BatchState::Collected(std::mem::take(buffer));
+                            remaining -= 1;
+                        } else {
+                            ensure!(
+                                buffer.len().saturating_add(reply.value.len()) <= max_bytes,
+                                "selection exceeds {max_bytes} bytes"
+                            );
+                            buffer.extend_from_slice(&reply.value);
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            for property in properties {
+                self.connection.delete_property(self.window, property)?;
+            }
+            self.connection.flush()?;
+            result?;
+            Ok(states
+                .into_iter()
+                .map(|state| match state {
+                    BatchState::Collected(data) => Some(data),
+                    _ => None,
+                })
+                .collect())
+        }
+
+        fn property(&mut self, index: usize) -> Result<Atom> {
+            if let Some(property) = self.properties[index] {
+                return Ok(property);
+            }
+            let atom = self
+                .connection
+                .intern_atom(false, format!("WAYLAND_CLIPBOARD_BATCH_{index}").as_bytes())?
+                .reply()?
+                .atom;
+            self.properties[index] = Some(atom);
+            Ok(atom)
         }
 
         fn read_inner(
@@ -168,7 +343,7 @@ pub(crate) mod x11 {
                 }
                 if Instant::now() >= deadline {
                     self.delete_property();
-                    bail!("selection timed out after {} seconds", timeout.as_secs());
+                    return Err(TimedOut.into());
                 }
 
                 let Some(event) = self.connection.poll_for_event()? else {
@@ -324,6 +499,59 @@ pub(crate) mod x11 {
         }
     }
 
+    /// A payload requested from the Wayland side; the fetch runs off the X11 loop so a slow source
+    /// cannot stall unrelated selection requests.
+    struct FetchJob {
+        mime: String,
+        result: Mutex<Option<Option<Shared>>>,
+    }
+
+    /// An X11 selection request that waits for a payload to arrive from the fetch thread.
+    struct WaitingRequest {
+        request: SelectionRequestEvent,
+        property: Atom,
+        mime: String,
+        job: Arc<FetchJob>,
+        deadline: Instant,
+    }
+
+    pub(crate) struct Fetcher {
+        requests: std::sync::mpsc::Sender<Arc<FetchJob>>,
+    }
+
+    impl Fetcher {
+        /// Start the fetch thread; the returned stream signals that a job finished.
+        pub(crate) fn spawn<F>(fetch: F) -> Result<(Self, UnixStream)>
+        where
+            F: Fn(&str) -> Option<Shared> + Send + 'static,
+        {
+            let (requests, receiver) = std::sync::mpsc::channel::<Arc<FetchJob>>();
+            let (wake, watch) = UnixStream::pair()?;
+            std::thread::spawn(move || {
+                for job in receiver {
+                    let value = fetch(&job.mime);
+                    *job.result
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value);
+                    if (&wake).write_all(&[0]).is_err() {
+                        break;
+                    }
+                }
+            });
+            watch.set_nonblocking(true)?;
+            Ok((Self { requests }, watch))
+        }
+
+        fn request(&self, mime: &str) -> Option<Arc<FetchJob>> {
+            let job = Arc::new(FetchJob {
+                mime: mime.to_owned(),
+                result: Mutex::new(None),
+            });
+            self.requests.send(job.clone()).ok()?;
+            Some(job)
+        }
+    }
+
     #[derive(Default)]
     struct SelectionState {
         revision: u64,
@@ -417,7 +645,11 @@ pub(crate) mod x11 {
         source: SelectionSource,
         revision: u64,
         offered: Vec<Offered>,
-        cache: HashMap<String, Option<Shared>>,
+        cache: HashMap<String, Shared>,
+        fetcher: Fetcher,
+        fetch_wake: UnixStream,
+        waiting: Vec<WaitingRequest>,
+        inflight: HashMap<String, Arc<FetchJob>>,
         /// Atoms are server-global for the connection's lifetime, so interning them once is enough.
         atoms_by_name: HashMap<String, Atom>,
         incr: Vec<IncrTransfer>,
@@ -430,7 +662,12 @@ pub(crate) mod x11 {
     }
 
     impl Server {
-        pub(crate) fn new(display: &str, source: SelectionSource) -> Result<Self> {
+        pub(crate) fn new(
+            display: &str,
+            source: SelectionSource,
+            fetcher: Fetcher,
+            fetch_wake: UnixStream,
+        ) -> Result<Self> {
             let (connection, screen) = x11rb::connect(Some(display))?;
             let screen = &connection.setup().roots[screen];
             let window = connection.generate_id()?;
@@ -459,6 +696,10 @@ pub(crate) mod x11 {
                 revision: u64::MAX,
                 offered: Vec::new(),
                 cache: HashMap::new(),
+                fetcher,
+                fetch_wake,
+                waiting: Vec::new(),
+                inflight: HashMap::new(),
                 atoms_by_name: HashMap::new(),
                 incr: Vec::new(),
                 pending: VecDeque::new(),
@@ -471,40 +712,39 @@ pub(crate) mod x11 {
             self.window
         }
 
-        pub(crate) fn serve<F>(mut self, mut fetch: F) -> Result<()>
-        where
-            F: FnMut(&str) -> Option<Shared>,
-        {
+        pub(crate) fn serve(mut self) -> Result<()> {
             let mut buffer = [0u8; 64];
             loop {
                 // Apply the newest offer before answering anything: a request that arrives together with
                 // a clipboard change must see the new content, not the previous one.
                 self.refresh()?;
+                self.complete_fetches()?;
                 while let Some(event) = self.pending.pop_front() {
-                    self.answer_event(event, &mut fetch);
+                    self.answer_event(event);
                 }
                 while let Some(event) = self.connection.poll_for_event()? {
-                    self.answer_event(event, &mut fetch);
+                    self.answer_event(event);
                 }
 
                 let mut fds = [
                     PollFd::new(self.connection.stream(), PollFlags::IN),
                     PollFd::new(&self.source.wake, PollFlags::IN),
+                    PollFd::new(&self.fetch_wake, PollFlags::IN),
                 ];
                 poll(&mut fds, None)?;
                 if fds[1].revents().contains(PollFlags::IN) {
                     let _ = (&self.source.wake).read(&mut buffer);
+                }
+                if fds[2].revents().contains(PollFlags::IN) {
+                    let _ = (&self.fetch_wake).read(&mut buffer);
                 }
             }
         }
 
         /// A single malformed or abandoned request must not terminate the wrapper, so failures are logged
         /// and the loop keeps serving.
-        fn answer_event<F>(&mut self, event: Event, fetch: &mut F)
-        where
-            F: FnMut(&str) -> Option<Shared>,
-        {
-            let result = self.handle(event, fetch);
+        fn answer_event(&mut self, event: Event) {
+            let result = self.handle(event);
             if let Err(error) = result {
                 if self.reported_errors < 5 {
                     self.reported_errors += 1;
@@ -643,12 +883,9 @@ pub(crate) mod x11 {
             }
         }
 
-        fn handle<F>(&mut self, event: Event, fetch: &mut F) -> Result<()>
-        where
-            F: FnMut(&str) -> Option<Shared>,
-        {
+        fn handle(&mut self, event: Event) -> Result<()> {
             match event {
-                Event::SelectionRequest(request) => self.answer(request, fetch)?,
+                Event::SelectionRequest(request) => self.answer(request)?,
                 Event::PropertyNotify(notify)
                     if notify.state == Property::DELETE
                         && self.incr.iter().any(|incr| {
@@ -662,76 +899,145 @@ pub(crate) mod x11 {
             Ok(())
         }
 
-        fn answer<F>(&mut self, request: SelectionRequestEvent, fetch: &mut F) -> Result<()>
-        where
-            F: FnMut(&str) -> Option<Shared>,
-        {
+        fn answer(&mut self, request: SelectionRequestEvent) -> Result<()> {
             let property = if request.property == NONE {
                 request.target
             } else {
                 request.property
             };
-            let mut granted = None;
+            if request.selection != self.atoms.CLIPBOARD || property == NONE {
+                return self.notify(request, None);
+            }
+
             let timestamp_atom = self.intern("TIMESTAMP")?;
-            if request.selection == self.atoms.CLIPBOARD && property != NONE {
-                if request.target == self.atoms.TARGETS {
-                    let mut atoms = Vec::with_capacity(self.offered.len() + 2);
-                    atoms.push(self.atoms.TARGETS);
-                    atoms.push(timestamp_atom);
-                    atoms.extend(self.offered.iter().map(|offered| offered.atom));
-                    let bytes: Vec<u8> = atoms.iter().flat_map(|atom| atom.to_ne_bytes()).collect();
-                    self.write(
-                        request.requestor,
-                        property,
-                        AtomEnum::ATOM.into(),
-                        32,
-                        &bytes,
-                    )?;
-                    granted = Some(property);
-                } else if request.target == timestamp_atom {
-                    // Clients that validate a selection ask for the time it was acquired; answering keeps
-                    // them from treating the content as invalid.
-                    self.write(
-                        request.requestor,
-                        property,
-                        timestamp_atom,
-                        32,
-                        &self.acquired_at.to_ne_bytes(),
-                    )?;
-                    granted = Some(property);
-                } else if let Some(mime) = self
-                    .offered
-                    .iter()
-                    .find(|offered| offered.atom == request.target)
-                    .map(|offered| offered.mime.clone())
-                    && let Some(data) = self.data(&mime, fetch)
-                {
-                    if data.len() <= INCR_THRESHOLD {
-                        self.write(request.requestor, property, request.target, 8, &data)?;
-                    } else {
-                        self.begin_incr(request.requestor, property, request.target, data)?;
-                    }
-                    granted = Some(property);
+            if request.target == self.atoms.TARGETS {
+                let mut atoms = Vec::with_capacity(self.offered.len() + 2);
+                atoms.push(self.atoms.TARGETS);
+                atoms.push(timestamp_atom);
+                atoms.extend(self.offered.iter().map(|offered| offered.atom));
+                let bytes: Vec<u8> = atoms.iter().flat_map(|atom| atom.to_ne_bytes()).collect();
+                self.write(
+                    request.requestor,
+                    property,
+                    AtomEnum::ATOM.into(),
+                    32,
+                    &bytes,
+                )?;
+                return self.notify(request, Some(property));
+            }
+            if request.target == timestamp_atom {
+                // Clients that validate a selection ask for the time it was acquired.
+                self.write(
+                    request.requestor,
+                    property,
+                    timestamp_atom,
+                    32,
+                    &self.acquired_at.to_ne_bytes(),
+                )?;
+                return self.notify(request, Some(property));
+            }
+
+            let Some(mime) = self
+                .offered
+                .iter()
+                .find(|offered| offered.atom == request.target)
+                .map(|offered| offered.mime.clone())
+            else {
+                return self.notify(request, None);
+            };
+            match self.lookup(&mime) {
+                Some(data) => self.serve_data(request, property, data),
+                None => {
+                    self.defer(request, property, mime);
+                    Ok(())
                 }
             }
-            self.notify(request, granted)
         }
 
-        fn data<F>(&mut self, mime: &str, fetch: &mut F) -> Option<Shared>
-        where
-            F: FnMut(&str) -> Option<Shared>,
-        {
+        /// Answer a request whose payload is already available.
+        fn serve_data(
+            &mut self,
+            request: SelectionRequestEvent,
+            property: Atom,
+            data: Shared,
+        ) -> Result<()> {
+            if data.len() <= INCR_THRESHOLD {
+                self.write(request.requestor, property, request.target, 8, &data)?;
+            } else {
+                self.begin_incr(request.requestor, property, request.target, data)?;
+            }
+            self.notify(request, Some(property))
+        }
+
+        /// Queue a request until the fetch thread delivers the payload.
+        fn defer(&mut self, request: SelectionRequestEvent, property: Atom, mime: String) {
+            let job = match self.inflight.get(&mime) {
+                Some(job) => job.clone(),
+                None => match self.fetcher.request(&mime) {
+                    Some(job) => {
+                        self.inflight.insert(mime.clone(), job.clone());
+                        job
+                    }
+                    None => {
+                        let _ = self.notify(request, None);
+                        return;
+                    }
+                },
+            };
+            self.waiting.push(WaitingRequest {
+                request,
+                property,
+                mime,
+                job,
+                deadline: Instant::now() + FETCH_TIMEOUT,
+            });
+        }
+
+        /// Answer requests whose payload has arrived, or refuse those whose fetch timed out.
+        fn complete_fetches(&mut self) -> Result<()> {
+            let now = Instant::now();
+            let mut index = 0;
+            while index < self.waiting.len() {
+                let result = self.waiting[index]
+                    .job
+                    .result
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                match result {
+                    Some(data) => {
+                        let waiting = self.waiting.swap_remove(index);
+                        self.inflight.remove(&waiting.mime);
+                        match data {
+                            Some(data) => {
+                                self.cache.insert(waiting.mime, data.clone());
+                                self.serve_data(waiting.request, waiting.property, data)?;
+                            }
+                            None => self.notify(waiting.request, None)?,
+                        }
+                    }
+                    None if self.waiting[index].deadline <= now => {
+                        let waiting = self.waiting.swap_remove(index);
+                        self.inflight.remove(&waiting.mime);
+                        eprintln!(
+                            "gave up fetching {} from Wayland after {}s",
+                            waiting.mime,
+                            FETCH_TIMEOUT.as_secs()
+                        );
+                        self.notify(waiting.request, None)?;
+                    }
+                    None => index += 1,
+                }
+            }
+            Ok(())
+        }
+
+        /// Payload we already hold, either mirrored from QQ or fetched earlier for this revision.
+        fn lookup(&self, mime: &str) -> Option<Shared> {
             if let Some(data) = lock_state(&self.source.state).data.get(mime) {
                 return Some(data.clone());
             }
-            if let Some(cached) = self.cache.get(mime) {
-                return cached.clone();
-            }
-            let fetched = fetch(mime);
-            if fetched.is_some() {
-                self.cache.insert(mime.to_owned(), fetched.clone());
-            }
-            fetched
+            self.cache.get(mime).cloned()
         }
 
         fn write(
