@@ -1,17 +1,32 @@
 pub(crate) mod x11 {
-    use std::thread;
+    use std::collections::{HashMap, VecDeque};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail, ensure};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
     use x11rb::protocol::xfixes::{self, SelectionEventMask};
     use x11rb::protocol::xproto::{
-        Atom, AtomEnum, ConnectionExt, CreateWindowAux, EventMask, GetPropertyReply, Property,
-        Timestamp, Window, WindowClass,
+        Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux, EventMask,
+        GetPropertyReply, PropMode, Property, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
+        SelectionRequestEvent, Timestamp, Window, WindowClass,
     };
     use x11rb::rust_connection::RustConnection;
-    use x11rb::{COPY_DEPTH_FROM_PARENT, CURRENT_TIME};
+    use x11rb::{COPY_DEPTH_FROM_PARENT, CURRENT_TIME, NONE};
+
+    /// How long a single blocking poll may wait before cancellation checks run again.
+    const POLL_SLICE: Duration = Duration::from_millis(50);
+    /// Largest payload written through a single property update; bigger values use INCR.
+    const INCR_THRESHOLD: usize = 64 * 1024;
+    /// Chunk size of an INCR transfer, kept well below the smallest maximum request size.
+    const INCR_CHUNK: usize = 64 * 1024;
+
+    /// Clipboard payload shared between the Wayland side and the X11 selection server.
+    pub(crate) type Shared = Arc<Box<[u8]>>;
 
     x11rb::atom_manager! {
         Atoms: AtomsCookie {
@@ -25,13 +40,12 @@ pub(crate) mod x11 {
     #[derive(Clone, Copy)]
     pub(crate) struct OwnerToken {
         window: Window,
-        timestamp: Timestamp,
     }
 
     impl OwnerToken {
         #[cfg(test)]
-        pub(crate) fn new(window: u32, timestamp: u32) -> Self {
-            Self { window, timestamp }
+        pub(crate) fn new(window: u32) -> Self {
+            Self { window }
         }
 
         pub(crate) fn id(self) -> u32 {
@@ -158,7 +172,8 @@ pub(crate) mod x11 {
                 }
 
                 let Some(event) = self.connection.poll_for_event()? else {
-                    thread::sleep(Duration::from_millis(10));
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    self.wait_readable(remaining.min(POLL_SLICE))?;
                     continue;
                 };
 
@@ -257,33 +272,14 @@ pub(crate) mod x11 {
             let _ = self.connection.flush();
         }
 
-        pub(crate) fn clear_if_owner(&self, owner: OwnerToken) -> Result<bool> {
-            let current = self
-                .connection
-                .get_selection_owner(self.atoms.CLIPBOARD)?
-                .reply()?
-                .owner;
-            if current != owner.window {
-                return Ok(false);
-            }
-            self.connection
-                .set_selection_owner(x11rb::NONE, self.atoms.CLIPBOARD, owner.timestamp)?
-                .check()?;
-            Ok(self
-                .connection
-                .get_selection_owner(self.atoms.CLIPBOARD)?
-                .reply()?
-                .owner
-                == x11rb::NONE)
-        }
-
-        pub(crate) fn is_empty(&self) -> Result<bool> {
-            Ok(self
-                .connection
-                .get_selection_owner(self.atoms.CLIPBOARD)?
-                .reply()?
-                .owner
-                == x11rb::NONE)
+        fn wait_readable(&self, timeout: Duration) -> Result<()> {
+            let mut fds = [PollFd::new(self.connection.stream(), PollFlags::IN)];
+            let timeout = Timespec {
+                tv_sec: timeout.as_secs() as i64,
+                tv_nsec: timeout.subsec_nanos() as i64,
+            };
+            poll(&mut fds, Some(&timeout))?;
+            Ok(())
         }
     }
 
@@ -322,16 +318,454 @@ pub(crate) mod x11 {
                 {
                     on_owner(OwnerToken {
                         window: event.owner,
-                        timestamp: event.selection_timestamp,
                     });
                 }
             }
+        }
+    }
+
+    #[derive(Default)]
+    struct SelectionState {
+        revision: u64,
+        mime_types: Vec<String>,
+        data: HashMap<String, Shared>,
+    }
+
+    /// Handle used by the mirror pipeline to tell the isolated X11 server what the clipboard holds.
+    #[derive(Clone)]
+    pub(crate) struct SelectionHandle {
+        state: Arc<Mutex<SelectionState>>,
+        wake: Arc<UnixStream>,
+    }
+
+    /// Server side of the control channel; wakes the selection loop when the offer changes.
+    pub(crate) struct SelectionSource {
+        state: Arc<Mutex<SelectionState>>,
+        wake: UnixStream,
+    }
+
+    impl SelectionHandle {
+        pub(crate) fn pair() -> Result<(Self, SelectionSource)> {
+            let (wake, watch) = UnixStream::pair()?;
+            let state = Arc::new(Mutex::new(SelectionState::default()));
+            Ok((
+                Self {
+                    state: state.clone(),
+                    wake: Arc::new(wake),
+                },
+                SelectionSource { state, wake: watch },
+            ))
+        }
+
+        fn replace(&self, state: SelectionState) {
+            *self.state.lock().unwrap() = state;
+            let _ = (&*self.wake).write_all(&[0]);
+        }
+
+        fn next_revision(&self) -> u64 {
+            self.state.lock().unwrap().revision.wrapping_add(1)
+        }
+
+        /// Offer content we hold locally, e.g. what QQ just put on the isolated X11 clipboard.
+        pub(crate) fn offer_data(&self, sources: Vec<(String, Shared)>) {
+            let revision = self.next_revision();
+            self.replace(SelectionState {
+                revision,
+                mime_types: sources.iter().map(|(mime, _)| mime.clone()).collect(),
+                data: sources.into_iter().collect(),
+            });
+        }
+
+        /// Announce the mime types of another Wayland client; payloads are fetched on demand.
+        pub(crate) fn offer_mime_types(&self, mime_types: Vec<String>) {
+            let revision = self.next_revision();
+            self.replace(SelectionState {
+                revision,
+                mime_types,
+                data: HashMap::new(),
+            });
+        }
+    }
+
+    struct IncrTransfer {
+        window: Window,
+        property: Atom,
+        target: Atom,
+        data: Shared,
+        offset: usize,
+    }
+
+    struct Offered {
+        atom: Atom,
+        mime: String,
+    }
+
+    /// Owns the isolated CLIPBOARD selection and answers X11 clients with the current clipboard.
+    ///
+    /// Keeping a live owner means QQ's X11 side always sees up-to-date content instead of an empty
+    /// selection it has to recover from, and no stale content is ever left behind.
+    pub(crate) struct Server {
+        connection: RustConnection,
+        window: Window,
+        atoms: Atoms,
+        source: SelectionSource,
+        revision: u64,
+        offered: Vec<Offered>,
+        cache: HashMap<String, Option<Shared>>,
+        incr: Vec<IncrTransfer>,
+        /// Events seen while waiting for an acquisition timestamp; they are answered after the offer is current.
+        pending: VecDeque<Event>,
+    }
+
+    impl Server {
+        pub(crate) fn new(display: &str, source: SelectionSource) -> Result<Self> {
+            let (connection, screen) = x11rb::connect(Some(display))?;
+            let screen = &connection.setup().roots[screen];
+            let window = connection.generate_id()?;
+            connection
+                .create_window(
+                    0,
+                    window,
+                    screen.root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::INPUT_ONLY,
+                    x11rb::NONE,
+                    &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                )?
+                .check()?;
+            let atoms = Atoms::new(&connection)?.reply()?;
+            source.wake.set_nonblocking(true)?;
+            Ok(Self {
+                connection,
+                window,
+                atoms,
+                source,
+                revision: u64::MAX,
+                offered: Vec::new(),
+                cache: HashMap::new(),
+                incr: Vec::new(),
+                pending: VecDeque::new(),
+            })
+        }
+
+        pub(crate) fn window(&self) -> Window {
+            self.window
+        }
+
+        pub(crate) fn serve<F>(mut self, mut fetch: F) -> Result<()>
+        where
+            F: FnMut(&str) -> Option<Shared>,
+        {
+            let mut buffer = [0u8; 64];
+            loop {
+                // Apply the newest offer before answering anything: a request that arrives together with
+                // a clipboard change must see the new content, not the previous one.
+                self.refresh()?;
+                while let Some(event) = self.pending.pop_front() {
+                    self.handle(event, &mut fetch)?;
+                }
+                while let Some(event) = self.connection.poll_for_event()? {
+                    self.handle(event, &mut fetch)?;
+                }
+
+                let mut fds = [
+                    PollFd::new(self.connection.stream(), PollFlags::IN),
+                    PollFd::new(&self.source.wake, PollFlags::IN),
+                ];
+                poll(&mut fds, None)?;
+                if fds[1].revents().contains(PollFlags::IN) {
+                    let _ = (&self.source.wake).read(&mut buffer);
+                }
+            }
+        }
+
+        fn refresh(&mut self) -> Result<()> {
+            let (revision, mime_types) = {
+                let state = self.source.state.lock().unwrap();
+                (state.revision, state.mime_types.clone())
+            };
+            if revision == self.revision {
+                return Ok(());
+            }
+            self.revision = revision;
+            self.cache.clear();
+            self.offered = self.offer_list(&mime_types)?;
+            if self.offered.is_empty() {
+                return Ok(());
+            }
+
+            // A concurrent copy can move the selection on between the timestamp and the request, in which
+            // case the server silently ignores us; retry once with a fresher timestamp before giving up.
+            for _ in 0..2 {
+                let timestamp = self.timestamp()?;
+                self.connection.set_selection_owner(
+                    self.window,
+                    self.atoms.CLIPBOARD,
+                    timestamp,
+                )?;
+                self.connection.flush()?;
+                let owner = self
+                    .connection
+                    .get_selection_owner(self.atoms.CLIPBOARD)?
+                    .reply()?
+                    .owner;
+                if owner == self.window {
+                    return Ok(());
+                }
+            }
+            eprintln!("failed to take ownership of the isolated X11 clipboard");
+            Ok(())
+        }
+
+        /// Intern the targets we advertise: text aliases plus every mime type of the offer.
+        fn offer_list(&self, mime_types: &[String]) -> Result<Vec<Offered>> {
+            let mut offered = Vec::new();
+            let text = mime_types
+                .iter()
+                .find(|mime| mime.starts_with("text/plain"))
+                .cloned();
+            if let Some(text) = &text {
+                for name in ["UTF8_STRING", "TEXT", "STRING", "text/plain"] {
+                    offered.push(Offered {
+                        atom: self.intern(name)?,
+                        mime: text.clone(),
+                    });
+                }
+            }
+            for mime in mime_types {
+                if mime.starts_with("text/plain")
+                    || matches!(
+                        mime.as_str(),
+                        "UTF8_STRING"
+                            | "TEXT"
+                            | "STRING"
+                            | "SAVE_TARGETS"
+                            | "MULTIPLE"
+                            | "TIMESTAMP"
+                    )
+                    || mime == crate::OWN_MIME
+                {
+                    continue;
+                }
+                offered.push(Offered {
+                    atom: self.intern(mime)?,
+                    mime: mime.clone(),
+                });
+            }
+            Ok(offered)
+        }
+
+        fn intern(&self, name: &str) -> Result<Atom> {
+            Ok(self
+                .connection
+                .intern_atom(false, name.as_bytes())?
+                .reply()?
+                .atom)
+        }
+
+        /// Fetch a fresh server timestamp so that taking ownership is not refused as stale.
+        fn timestamp(&mut self) -> Result<Timestamp> {
+            self.connection.change_property(
+                PropMode::REPLACE,
+                self.window,
+                self.atoms.PROPERTY,
+                AtomEnum::STRING,
+                8,
+                0,
+                &[],
+            )?;
+            self.connection.flush()?;
+            loop {
+                let event = self.connection.wait_for_event()?;
+                if let Event::PropertyNotify(notify) = &event
+                    && notify.window == self.window
+                    && notify.atom == self.atoms.PROPERTY
+                {
+                    return Ok(notify.time);
+                }
+                self.pending.push_back(event);
+            }
+        }
+
+        fn handle<F>(&mut self, event: Event, fetch: &mut F) -> Result<()>
+        where
+            F: FnMut(&str) -> Option<Shared>,
+        {
+            match event {
+                Event::SelectionRequest(request) => self.answer(request, fetch)?,
+                Event::PropertyNotify(notify)
+                    if notify.state == Property::DELETE
+                        && self.incr.iter().any(|incr| {
+                            incr.window == notify.window && incr.property == notify.atom
+                        }) =>
+                {
+                    self.advance(notify.window, notify.atom)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn answer<F>(&mut self, request: SelectionRequestEvent, fetch: &mut F) -> Result<()>
+        where
+            F: FnMut(&str) -> Option<Shared>,
+        {
+            let property = if request.property == NONE {
+                request.target
+            } else {
+                request.property
+            };
+            let mut granted = None;
+            if request.selection == self.atoms.CLIPBOARD && property != NONE {
+                if request.target == self.atoms.TARGETS {
+                    let mut atoms = Vec::with_capacity(self.offered.len() + 1);
+                    atoms.push(self.atoms.TARGETS);
+                    atoms.extend(self.offered.iter().map(|offered| offered.atom));
+                    let bytes: Vec<u8> = atoms.iter().flat_map(|atom| atom.to_ne_bytes()).collect();
+                    self.write(
+                        request.requestor,
+                        property,
+                        AtomEnum::ATOM.into(),
+                        32,
+                        &bytes,
+                    )?;
+                    granted = Some(property);
+                } else if let Some(mime) = self
+                    .offered
+                    .iter()
+                    .find(|offered| offered.atom == request.target)
+                    .map(|offered| offered.mime.clone())
+                    && let Some(data) = self.data(&mime, fetch)
+                {
+                    if data.len() <= INCR_THRESHOLD {
+                        self.write(request.requestor, property, request.target, 8, &data)?;
+                    } else {
+                        self.begin_incr(request.requestor, property, request.target, data)?;
+                    }
+                    granted = Some(property);
+                }
+            }
+            self.notify(request, granted)
+        }
+
+        fn data<F>(&mut self, mime: &str, fetch: &mut F) -> Option<Shared>
+        where
+            F: FnMut(&str) -> Option<Shared>,
+        {
+            if let Some(data) = self.source.state.lock().unwrap().data.get(mime) {
+                return Some(data.clone());
+            }
+            if let Some(cached) = self.cache.get(mime) {
+                return cached.clone();
+            }
+            let fetched = fetch(mime);
+            self.cache.insert(mime.to_owned(), fetched.clone());
+            fetched
+        }
+
+        fn write(
+            &self,
+            window: Window,
+            property: Atom,
+            type_: Atom,
+            format: u8,
+            data: &[u8],
+        ) -> Result<()> {
+            let unit = usize::from(format / 8).max(1);
+            let length = u32::try_from(data.len() / unit).unwrap_or(u32::MAX);
+            self.connection.change_property(
+                PropMode::REPLACE,
+                window,
+                property,
+                type_,
+                format,
+                length,
+                data,
+            )?;
+            Ok(())
+        }
+
+        fn begin_incr(
+            &mut self,
+            window: Window,
+            property: Atom,
+            target: Atom,
+            data: Shared,
+        ) -> Result<()> {
+            let length = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            self.write(window, property, self.atoms.INCR, 32, &length.to_ne_bytes())?;
+            self.connection.change_window_attributes(
+                window,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )?;
+            if self.incr.len() >= 8 {
+                self.incr.remove(0);
+            }
+            self.incr.push(IncrTransfer {
+                window,
+                property,
+                target,
+                data,
+                offset: 0,
+            });
+            Ok(())
+        }
+
+        fn advance(&mut self, window: Window, property: Atom) -> Result<()> {
+            let Some(index) = self
+                .incr
+                .iter()
+                .position(|incr| incr.window == window && incr.property == property)
+            else {
+                return Ok(());
+            };
+
+            // Every chunk must be consumed before the next one is written; only a consumed last chunk
+            // is acknowledged with the empty property that terminates the transfer.
+            let transfer = &self.incr[index];
+            let (target, chunk, finished) = if transfer.offset == transfer.data.len() {
+                (transfer.target, Vec::new(), true)
+            } else {
+                let start = transfer.offset;
+                let end = (start + INCR_CHUNK).min(transfer.data.len());
+                (transfer.target, transfer.data[start..end].to_vec(), false)
+            };
+
+            self.write(window, property, target, 8, &chunk)?;
+            if finished {
+                self.incr.swap_remove(index);
+            } else {
+                self.incr[index].offset += chunk.len();
+            }
+            self.connection.flush()?;
+            Ok(())
+        }
+
+        fn notify(&self, request: SelectionRequestEvent, property: Option<Atom>) -> Result<()> {
+            let event = SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: request.time,
+                requestor: request.requestor,
+                selection: request.selection,
+                target: request.target,
+                property: property.unwrap_or(NONE),
+            };
+            self.connection
+                .send_event(false, request.requestor, EventMask::NO_EVENT, event)?;
+            self.connection.flush()?;
+            Ok(())
         }
     }
 }
 
 pub(crate) mod wayland {
     use std::collections::HashMap;
+    use std::io::Read;
 
     use anyhow::{Context, Result, ensure};
     use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -357,6 +791,29 @@ pub(crate) mod wayland {
             .context("failed to publish clipboard to Wayland")
     }
 
+    /// Read one mime type from the current Wayland clipboard, used to answer X11 requests on demand.
+    pub(crate) fn read(mime: &str, max_bytes: usize) -> Option<super::x11::Shared> {
+        use std::sync::Arc;
+
+        use wl_clipboard_rs::paste::{
+            ClipboardType, MimeType as PasteMimeType, Seat, get_contents,
+        };
+
+        let (reader, _) = get_contents(
+            ClipboardType::Regular,
+            Seat::Unspecified,
+            PasteMimeType::Specific(mime),
+        )
+        .ok()?;
+        let mut data = Vec::new();
+        let mut limited = reader.take(max_bytes as u64 + 1);
+        limited.read_to_end(&mut data).ok()?;
+        if data.len() > max_bytes {
+            return None;
+        }
+        Some(Arc::new(data.into_boxed_slice()))
+    }
+
     #[derive(Clone, PartialEq, Eq, Hash)]
     enum Offer {
         Ext(ExtDataControlOfferV1),
@@ -366,6 +823,7 @@ pub(crate) mod wayland {
     struct State {
         on_selection: Box<dyn FnMut(Vec<String>) + Send>,
         watching: bool,
+        pending: Option<Vec<String>>,
         offers: HashMap<Offer, Vec<String>>,
         _seats: Vec<WlSeat>,
         _ext_manager: Option<ExtDataControlManagerV1>,
@@ -382,6 +840,9 @@ pub(crate) mod wayland {
                 .unwrap_or_default();
             if self.watching {
                 (self.on_selection)(mime_types);
+            } else {
+                // The selection that exists when the data devices are created must be replayed later.
+                self.pending = Some(mime_types);
             }
         }
     }
@@ -538,6 +999,7 @@ pub(crate) mod wayland {
             let mut state = State {
                 on_selection: Box::new(on_selection),
                 watching: false,
+                pending: None,
                 offers: HashMap::new(),
                 _seats: seats,
                 _ext_manager: ext_manager,
@@ -549,6 +1011,9 @@ pub(crate) mod wayland {
                 .roundtrip(&mut state)
                 .context("failed to initialize Wayland clipboard watcher")?;
             state.watching = true;
+            if let Some(mime_types) = state.pending.take() {
+                (state.on_selection)(mime_types);
+            }
             Ok(Self { queue, state })
         }
 

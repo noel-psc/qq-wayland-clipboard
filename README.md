@@ -63,7 +63,7 @@ wrapper 在前台运行并管理 QQ 和 Xvfb 的生命周期。按 Ctrl+C 可停
 
 **问题一：即使在 Wayland 会话下，QQ 仍然优先检查 X11 剪贴板，而 KDE 的剪贴板同步器只会将 Wayland 剪贴板内容同步给 X11 前台应用。这导致 QQ 总是读取到 X11 剪贴板的旧内容。**
 
-因此，使用单独的 X11 服务器（Xvfb）隔离 QQ，使它总是读取失败，从而 Fallback 到 Wayland 剪贴板逻辑。
+因此，使用单独的 X11 服务器（Xvfb）隔离 QQ，并由 wrapper 自己持有这个隔离 X11 剪贴板的 selection：它按需通过 data-control 从当前 Wayland 剪贴板读取内容（大对象走 INCR），直接回答 QQ 的 X11 请求。这样 QQ 第一次查询 X11 就能拿到最新内容，既不会读到旧数据，也不必先失败再退回 Wayland——后者的回退过程会带来约 1 秒的可感知延迟。
 
 **问题二：QQ 复制的图片、富文本和文件使用了 QQ 私有格式，其他 Wayland 应用无法识别。**
 
@@ -73,6 +73,7 @@ wrapper 在前台运行并管理 QQ 和 Xvfb 的生命周期。按 Ctrl+C 可停
 
 - 不同应用对混合图文 MIME 的选择方式不同，可能不支持 QQ 的 `text/html` 格式，从而只能读取纯文本。
 - Wayland data-control 不提供条件更新 selection 的原子操作。目前 bridge 会通过 Generation Ticking 以缩小竞态窗口，但无法保证与另一个应用同时复制时的绝对顺序。
+- 隔离 X11 上的内容按需从 Wayland 来源读取。如果来源应用已经退出或拒绝提供某个 MIME，该 target 会被拒绝，QQ 只能退回它自己的 Wayland 路径。
 
 ## 6. 许可
 

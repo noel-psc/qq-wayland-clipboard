@@ -12,7 +12,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 quick-xml = "0.41"
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["event", "process"] }
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 url = "2.5"
 wayland-client = "0.31"

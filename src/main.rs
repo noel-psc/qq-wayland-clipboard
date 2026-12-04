@@ -12,7 +12,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use platform::wayland::{self, MimeSource, MimeType, Source, Watcher as WaylandWatcher};
-use platform::x11::{Clipboard as XClipboard, OwnerToken, Target as XTarget, Watcher as XWatcher};
+use platform::x11::{
+    Clipboard as XClipboard, OwnerToken, SelectionHandle, Server as XServer, Shared as XShared,
+    Target as XTarget, Watcher as XWatcher,
+};
 use quick_xml::{Reader, XmlVersion, events::Event};
 use rustix::process::{Pid, Signal, kill_process};
 use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM};
@@ -269,14 +272,29 @@ fn main() -> Result<()> {
     // If either generation has changed by the time the job is processed, it is considered outdated and will not be mirrored.
     let x_generation = Arc::new(AtomicU64::new(0));
     let wayland_generation = Arc::new(AtomicU64::new(0));
+    let (selection, selection_source) = SelectionHandle::pair()?;
     let observed_wayland_generation = wayland_generation.clone();
+    let observed_wayland_selection = selection.clone();
     let wayland_watcher = WaylandWatcher::new(move |mime_types| {
         if !mime_types.iter().any(|mime_type| mime_type == OWN_MIME) {
             observed_wayland_generation.fetch_add(1, Ordering::SeqCst);
+            observed_wayland_selection.offer_mime_types(mime_types);
         }
     })?;
     let jobs = Arc::new(LatestJob::default());
     let x_watcher = XWatcher::new(&display).context("failed to watch isolated X11 clipboard")?;
+
+    // Worker Type 0: Serve the isolated X11 clipboard ourselves so that QQ never reads stale or missing content.
+    let server = XServer::new(&display, selection_source)
+        .context("failed to own the isolated X11 clipboard")?;
+    let server_window = server.window();
+    let service_events = events.clone();
+    thread::spawn(move || {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            server.serve(|mime| wayland::read(mime, MAX_SELECTION_BYTES))
+        }));
+        let _ = service_events.send(LaunchEvent::Service("X11 selection server", result));
+    });
 
     // Worker Type 1: Watch for Wayland clipboard changes and increment the generation when a copy is observed.
     let service_events = events.clone();
@@ -293,6 +311,10 @@ fn main() -> Result<()> {
     thread::spawn(move || {
         let result = catch_unwind(AssertUnwindSafe(|| {
             x_watcher.run(move |owner| {
+                // Our own selection server changes the owner too; only QQ's copies are worth mirroring.
+                if owner.id() == server_window {
+                    return;
+                }
                 // When QQ copies to the X11 clipboard, we increment the generation and push a new job to the queue.
                 let x_generation = observed_x_generation.fetch_add(1, Ordering::SeqCst) + 1;
                 pending_jobs.push(ClipboardJob {
@@ -312,12 +334,20 @@ fn main() -> Result<()> {
             XClipboard::new(&display).context("failed to open isolated X11 clipboard")?;
         let targets = XTargets::new(&clipboard)?;
         let jobs = jobs.clone();
+        let selection = selection.clone();
         let x_generation = x_generation.clone();
         let wayland_generation = wayland_generation.clone();
         let service_events = events.clone();
         thread::spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                bridge(clipboard, targets, jobs, x_generation, wayland_generation)
+                bridge(
+                    clipboard,
+                    targets,
+                    jobs,
+                    selection,
+                    x_generation,
+                    wayland_generation,
+                )
             }));
             let _ = service_events.send(LaunchEvent::Service(name, result));
         });
@@ -383,6 +413,7 @@ fn bridge(
     mut clipboard: XClipboard,
     targets: XTargets,
     jobs: Arc<LatestJob>,
+    selection: SelectionHandle,
     x_generation: Arc<AtomicU64>,
     wayland_generation: Arc<AtomicU64>,
 ) -> Result<()> {
@@ -392,6 +423,7 @@ fn bridge(
         let result = mirror(
             &mut clipboard,
             targets,
+            &selection,
             job,
             &x_generation,
             &wayland_generation,
@@ -401,18 +433,13 @@ fn bridge(
         {
             eprintln!("failed to mirror isolated X11 clipboard: {error:#}");
         }
-
-        if job.x_generation == x_generation.load(Ordering::SeqCst)
-            && job.wayland_generation != wayland_generation.load(Ordering::SeqCst)
-        {
-            clipboard.clear_if_owner(job.owner)?;
-        }
     }
 }
 
 fn mirror(
     clipboard: &mut XClipboard,
     targets: XTargets,
+    selection: &SelectionHandle,
     job: ClipboardJob,
     x_generation: &AtomicU64,
     wayland_generation: &AtomicU64,
@@ -466,7 +493,7 @@ fn mirror(
         };
         let size = image.len();
         if publish(
-            clipboard,
+            selection,
             job,
             x_generation,
             wayland_generation,
@@ -528,33 +555,61 @@ fn mirror(
         });
     }
     let count = sources.len();
-    if publish(clipboard, job, x_generation, wayland_generation, sources)? {
+    if publish(selection, job, x_generation, wayland_generation, sources)? {
         eprintln!("mirrored text clipboard: {count} MIME types");
     }
     Ok(())
 }
 
+/// Publish mirrored content to Wayland and hand it to the isolated X11 selection server.
 fn publish(
-    clipboard: &XClipboard,
+    selection: &SelectionHandle,
     job: ClipboardJob,
     x_generation: &AtomicU64,
     wayland_generation: &AtomicU64,
-    mut sources: Vec<MimeSource>,
+    sources: Vec<MimeSource>,
 ) -> Result<bool> {
     job.ensure_current(x_generation, wayland_generation)?;
-    if !clipboard.clear_if_owner(job.owner)? {
-        return Ok(false);
-    }
-    job.ensure_current(x_generation, wayland_generation)?;
-    if !clipboard.is_empty()? {
-        return Ok(false);
-    }
 
-    sources.push(MimeSource {
+    // Split the payload: the selection server keeps the bytes so that X11 clients (QQ included) read
+    // the same content the rest of the session sees.
+    let mut offered = Vec::with_capacity(sources.len());
+    let mut wayland_sources = Vec::with_capacity(sources.len() + 1);
+    for source in sources {
+        let MimeSource {
+            source: data,
+            mime_type,
+        } = source;
+        let mime = match &mime_type {
+            MimeType::Specific(mime) => Some(mime.clone()),
+            MimeType::Text => Some("text/plain".to_owned()),
+            MimeType::Autodetect => None,
+        };
+        if let Source::Bytes(bytes) = data {
+            let shared: XShared = Arc::new(bytes);
+            if let Some(mime) = mime {
+                offered.push((mime, shared.clone()));
+            }
+            wayland_sources.push(MimeSource {
+                source: Source::Bytes(shared.as_ref().clone()),
+                mime_type,
+            });
+        } else {
+            wayland_sources.push(MimeSource {
+                source: data,
+                mime_type,
+            });
+        }
+    }
+    wayland_sources.push(MimeSource {
         source: Source::Bytes(Vec::new().into_boxed_slice()),
         mime_type: MimeType::Specific(OWN_MIME.to_owned()),
     });
-    wayland::copy(sources)?;
+
+    // The last checkpoint before the clipboard actually changes.
+    job.ensure_current(x_generation, wayland_generation)?;
+    wayland::copy(wayland_sources)?;
+    selection.offer_data(offered);
     Ok(true)
 }
 
@@ -567,7 +622,7 @@ mod tests {
         let x_generation = AtomicU64::new(3);
         let wayland_generation = AtomicU64::new(5);
         let job = ClipboardJob {
-            owner: OwnerToken::new(1, 1),
+            owner: OwnerToken::new(1),
             x_generation: 3,
             wayland_generation: 5,
         };
@@ -585,7 +640,7 @@ mod tests {
         let jobs = LatestJob::default();
         for x_generation in [1, 2] {
             jobs.push(ClipboardJob {
-                owner: OwnerToken::new(x_generation, x_generation),
+                owner: OwnerToken::new(x_generation),
                 x_generation: x_generation.into(),
                 wayland_generation: 0,
             });
