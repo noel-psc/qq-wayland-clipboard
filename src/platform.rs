@@ -344,6 +344,12 @@ pub(crate) mod x11 {
         wake: UnixStream,
     }
 
+    fn lock_state(state: &Mutex<SelectionState>) -> std::sync::MutexGuard<'_, SelectionState> {
+        state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     impl SelectionHandle {
         pub(crate) fn pair() -> Result<(Self, SelectionSource)> {
             let (wake, watch) = UnixStream::pair()?;
@@ -358,12 +364,12 @@ pub(crate) mod x11 {
         }
 
         fn replace(&self, state: SelectionState) {
-            *self.state.lock().unwrap() = state;
+            *lock_state(&self.state) = state;
             let _ = (&*self.wake).write_all(&[0]);
         }
 
         fn next_revision(&self) -> u64 {
-            self.state.lock().unwrap().revision.wrapping_add(1)
+            lock_state(&self.state).revision.wrapping_add(1)
         }
 
         /// Offer content we hold locally, e.g. what QQ just put on the isolated X11 clipboard.
@@ -412,9 +418,15 @@ pub(crate) mod x11 {
         revision: u64,
         offered: Vec<Offered>,
         cache: HashMap<String, Option<Shared>>,
+        /// Atoms are server-global for the connection's lifetime, so interning them once is enough.
+        atoms_by_name: HashMap<String, Atom>,
         incr: Vec<IncrTransfer>,
         /// Events seen while waiting for an acquisition timestamp; they are answered after the offer is current.
         pending: VecDeque<Event>,
+        /// How many per-request failures were already reported.
+        reported_errors: usize,
+        /// Server time at which the current selection was acquired, reported for the TIMESTAMP target.
+        acquired_at: Timestamp,
     }
 
     impl Server {
@@ -447,8 +459,11 @@ pub(crate) mod x11 {
                 revision: u64::MAX,
                 offered: Vec::new(),
                 cache: HashMap::new(),
+                atoms_by_name: HashMap::new(),
                 incr: Vec::new(),
                 pending: VecDeque::new(),
+                reported_errors: 0,
+                acquired_at: 0,
             })
         }
 
@@ -466,10 +481,10 @@ pub(crate) mod x11 {
                 // a clipboard change must see the new content, not the previous one.
                 self.refresh()?;
                 while let Some(event) = self.pending.pop_front() {
-                    self.handle(event, &mut fetch)?;
+                    self.answer_event(event, &mut fetch);
                 }
                 while let Some(event) = self.connection.poll_for_event()? {
-                    self.handle(event, &mut fetch)?;
+                    self.answer_event(event, &mut fetch);
                 }
 
                 let mut fds = [
@@ -483,23 +498,55 @@ pub(crate) mod x11 {
             }
         }
 
-        fn refresh(&mut self) -> Result<()> {
-            let (revision, mime_types) = {
-                let state = self.source.state.lock().unwrap();
-                (state.revision, state.mime_types.clone())
-            };
-            if revision == self.revision {
-                return Ok(());
+        /// A single malformed or abandoned request must not terminate the wrapper, so failures are logged
+        /// and the loop keeps serving.
+        fn answer_event<F>(&mut self, event: Event, fetch: &mut F)
+        where
+            F: FnMut(&str) -> Option<Shared>,
+        {
+            let result = self.handle(event, fetch);
+            if let Err(error) = result {
+                if self.reported_errors < 5 {
+                    self.reported_errors += 1;
+                    eprintln!("failed to answer an isolated X11 request: {error:#}");
+                } else if self.reported_errors == 5 {
+                    self.reported_errors += 1;
+                    eprintln!("further isolated X11 request failures are not reported");
+                }
             }
-            self.revision = revision;
+        }
+
+        fn refresh(&mut self) -> Result<()> {
+            let mime_types = {
+                let state = lock_state(&self.source.state);
+                if state.revision == self.revision {
+                    return Ok(());
+                }
+                state.mime_types.clone()
+            };
             self.cache.clear();
             self.offered = self.offer_list(&mime_types)?;
             if self.offered.is_empty() {
+                self.revision = {
+                    let state = lock_state(&self.source.state);
+                    state.revision
+                };
                 return Ok(());
             }
+            if self.acquire()? {
+                self.revision = {
+                    let state = lock_state(&self.source.state);
+                    state.revision
+                };
+            }
+            Ok(())
+        }
 
+        /// Take the selection, returning false when another copy won the race; the caller retries on the
+        /// next event instead of spinning.
+        fn acquire(&mut self) -> Result<bool> {
             // A concurrent copy can move the selection on between the timestamp and the request, in which
-            // case the server silently ignores us; retry once with a fresher timestamp before giving up.
+            // case the server silently ignores us; retry once with a fresher timestamp.
             for _ in 0..2 {
                 let timestamp = self.timestamp()?;
                 self.connection.set_selection_owner(
@@ -514,21 +561,21 @@ pub(crate) mod x11 {
                     .reply()?
                     .owner;
                 if owner == self.window {
-                    return Ok(());
+                    self.acquired_at = timestamp;
+                    return Ok(true);
                 }
             }
-            eprintln!("failed to take ownership of the isolated X11 clipboard");
-            Ok(())
+            Ok(false)
         }
 
         /// Intern the targets we advertise: text aliases plus every mime type of the offer.
-        fn offer_list(&self, mime_types: &[String]) -> Result<Vec<Offered>> {
+        fn offer_list(&mut self, mime_types: &[String]) -> Result<Vec<Offered>> {
             let mut offered = Vec::new();
             let text = mime_types
                 .iter()
                 .find(|mime| mime.starts_with("text/plain"))
                 .cloned();
-            if let Some(text) = &text {
+            if let Some(text) = text.clone() {
                 for name in ["UTF8_STRING", "TEXT", "STRING", "text/plain"] {
                     offered.push(Offered {
                         atom: self.intern(name)?,
@@ -559,12 +606,17 @@ pub(crate) mod x11 {
             Ok(offered)
         }
 
-        fn intern(&self, name: &str) -> Result<Atom> {
-            Ok(self
+        fn intern(&mut self, name: &str) -> Result<Atom> {
+            if let Some(atom) = self.atoms_by_name.get(name) {
+                return Ok(*atom);
+            }
+            let atom = self
                 .connection
                 .intern_atom(false, name.as_bytes())?
                 .reply()?
-                .atom)
+                .atom;
+            self.atoms_by_name.insert(name.to_owned(), atom);
+            Ok(atom)
         }
 
         /// Fetch a fresh server timestamp so that taking ownership is not refused as stale.
@@ -620,10 +672,12 @@ pub(crate) mod x11 {
                 request.property
             };
             let mut granted = None;
+            let timestamp_atom = self.intern("TIMESTAMP")?;
             if request.selection == self.atoms.CLIPBOARD && property != NONE {
                 if request.target == self.atoms.TARGETS {
-                    let mut atoms = Vec::with_capacity(self.offered.len() + 1);
+                    let mut atoms = Vec::with_capacity(self.offered.len() + 2);
                     atoms.push(self.atoms.TARGETS);
+                    atoms.push(timestamp_atom);
                     atoms.extend(self.offered.iter().map(|offered| offered.atom));
                     let bytes: Vec<u8> = atoms.iter().flat_map(|atom| atom.to_ne_bytes()).collect();
                     self.write(
@@ -632,6 +686,17 @@ pub(crate) mod x11 {
                         AtomEnum::ATOM.into(),
                         32,
                         &bytes,
+                    )?;
+                    granted = Some(property);
+                } else if request.target == timestamp_atom {
+                    // Clients that validate a selection ask for the time it was acquired; answering keeps
+                    // them from treating the content as invalid.
+                    self.write(
+                        request.requestor,
+                        property,
+                        timestamp_atom,
+                        32,
+                        &self.acquired_at.to_ne_bytes(),
                     )?;
                     granted = Some(property);
                 } else if let Some(mime) = self
@@ -656,14 +721,16 @@ pub(crate) mod x11 {
         where
             F: FnMut(&str) -> Option<Shared>,
         {
-            if let Some(data) = self.source.state.lock().unwrap().data.get(mime) {
+            if let Some(data) = lock_state(&self.source.state).data.get(mime) {
                 return Some(data.clone());
             }
             if let Some(cached) = self.cache.get(mime) {
                 return cached.clone();
             }
             let fetched = fetch(mime);
-            self.cache.insert(mime.to_owned(), fetched.clone());
+            if fetched.is_some() {
+                self.cache.insert(mime.to_owned(), fetched.clone());
+            }
             fetched
         }
 
@@ -726,20 +793,23 @@ pub(crate) mod x11 {
 
             // Every chunk must be consumed before the next one is written; only a consumed last chunk
             // is acknowledged with the empty property that terminates the transfer.
-            let transfer = &self.incr[index];
-            let (target, chunk, finished) = if transfer.offset == transfer.data.len() {
-                (transfer.target, Vec::new(), true)
-            } else {
-                let start = transfer.offset;
-                let end = (start + INCR_CHUNK).min(transfer.data.len());
-                (transfer.target, transfer.data[start..end].to_vec(), false)
+            let (target, data, start, end, finished) = {
+                let transfer = &self.incr[index];
+                if transfer.offset == transfer.data.len() {
+                    let end = transfer.data.len();
+                    (transfer.target, transfer.data.clone(), end, end, true)
+                } else {
+                    let start = transfer.offset;
+                    let end = (start + INCR_CHUNK).min(transfer.data.len());
+                    (transfer.target, transfer.data.clone(), start, end, false)
+                }
             };
 
-            self.write(window, property, target, 8, &chunk)?;
+            self.write(window, property, target, 8, &data[start..end])?;
             if finished {
                 self.incr.swap_remove(index);
             } else {
-                self.incr[index].offset += chunk.len();
+                self.incr[index].offset = end;
             }
             self.connection.flush()?;
             Ok(())
